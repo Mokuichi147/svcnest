@@ -234,6 +234,54 @@ impl Lock {
     }
 }
 
+/// ロックや状態ファイルの更新日時を進める間隔。
+#[cfg(unix)]
+pub const KEEP_FRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// /tmp の定期掃除（macOS の tmp_cleaner は 3 日、Linux の systemd-tmpfiles は既定で 10 日）は、
+/// 長く触られていない通常ファイルを使用中でも削除する。ロックファイルが消えると、次に取得した側が
+/// 新しいファイルでロックを取れてしまい、daemon やサービスの二重起動を防げない。
+/// 消されたファイルは作り直さず、存在するものの更新日時だけを進める。
+#[cfg(unix)]
+pub fn keep_fresh(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(());
+    }
+    file.set_modified(SystemTime::now())
+}
+
+/// daemon が使う /tmp 配下のファイル（daemon のロック、各サービスのロック・状態、daemon.pid）。
+#[cfg(unix)]
+pub fn runtime_files(paths: &Paths) -> Vec<PathBuf> {
+    let mut files = vec![paths.daemon_lock()];
+    if let Ok(entries) = fs::read_dir(&paths.runtime) {
+        files.extend(entries.filter_map(|entry| entry.ok().map(|entry| entry.path())));
+    }
+    files
+}
+
+/// `files` が返すファイルの更新日時を、起動直後と一定間隔ごとに進めるタスクを開始する。
+#[cfg(unix)]
+pub fn spawn_keep_fresh(
+    mut files: impl FnMut() -> Vec<PathBuf> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(KEEP_FRESH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            for file in files() {
+                let _ = keep_fresh(&file);
+            }
+        }
+    })
+}
+
 #[cfg(windows)]
 fn named_mutex(path: &Path) -> Result<Option<windows_sys::Win32::Foundation::HANDLE>> {
     use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
@@ -390,4 +438,31 @@ fn persist_windows(temporary_path: &Path, path: &Path) -> Result<()> {
     Err(last_error
         .unwrap_or_else(|| std::io::Error::other("Windows file replacement timed out"))
         .into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn keep_fresh_advances_held_files_without_recreating_removed_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(temp.path().join("state"))).unwrap();
+        let lock_path = paths.runtime.join("svc-api.lock");
+        let _lock = Lock::try_acquire(&lock_path).unwrap().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60);
+        File::open(&lock_path).unwrap().set_modified(old).unwrap();
+
+        assert!(runtime_files(&paths).contains(&lock_path));
+        assert!(runtime_files(&paths).contains(&paths.daemon_lock()));
+        keep_fresh(&lock_path).unwrap();
+        let modified = fs::metadata(&lock_path).unwrap().modified().unwrap();
+        assert!(modified > SystemTime::now() - Duration::from_secs(60));
+
+        let removed = paths.runtime.join("svc-gone.lock");
+        assert!(keep_fresh(&removed).is_err());
+        assert!(!removed.exists());
+        let _ = fs::remove_dir_all(&paths.runtime);
+    }
 }

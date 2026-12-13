@@ -421,6 +421,12 @@ pub async fn serve(paths: Paths) -> Result<()> {
         &paths.runtime.join("daemon.pid"),
         std::process::id().to_string().as_bytes(),
     )?;
+    // /tmp の定期掃除で、使用中のロックや状態ファイルが消されないようにする。
+    #[cfg(unix)]
+    let keep_fresh = {
+        let paths = paths.clone();
+        crate::paths::spawn_keep_fresh(move || crate::paths::runtime_files(&paths))
+    };
     let state = Arc::new(Mutex::new(State {
         paths: paths.clone(),
         runners: BTreeMap::new(),
@@ -474,6 +480,8 @@ pub async fn serve(paths: Paths) -> Result<()> {
     }
     let result = state.lock().await.shutdown().await;
     clients.abort_all();
+    #[cfg(unix)]
+    keep_fresh.abort();
     drop(listener);
     #[cfg(unix)]
     logging::remove_if_exists(&paths.endpoint())?;

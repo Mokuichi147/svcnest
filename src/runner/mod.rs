@@ -66,6 +66,12 @@ pub async fn serve(paths: &Paths, name: &str) -> Result<()> {
     if stop_rx.try_recv().is_ok() {
         return Ok(());
     }
+    // daemon が先に終了しても、自分のロックと状態ファイルが /tmp の定期掃除で消されないようにする。
+    #[cfg(unix)]
+    let _keep_fresh = KeepFresh(crate::paths::spawn_keep_fresh({
+        let files = vec![paths.service_lock(name), paths.status(name)];
+        move || files.clone()
+    }));
     let log = Arc::new(Mutex::new(RotatingLog::new(&paths.log(name))?));
     let mut backoff = policy::Backoff::default();
     loop {
@@ -308,5 +314,16 @@ pub fn stored_status(paths: &Paths, config: &ServiceConfig) -> RuntimeStatus {
             status
         }
         _ => RuntimeStatus::default(),
+    }
+}
+
+/// 破棄時に更新日時を進めるタスクを止める。
+#[cfg(unix)]
+pub(crate) struct KeepFresh(pub(crate) tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl Drop for KeepFresh {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }

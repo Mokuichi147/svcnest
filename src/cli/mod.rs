@@ -666,6 +666,15 @@ async fn foreground(paths: &Paths, name: Option<String>) -> Result<i32> {
             ),
         );
     };
+    // daemon が無くても、ロックと状態ファイルが /tmp の定期掃除で消されないようにする。
+    #[cfg(unix)]
+    let _keep_fresh = crate::runner::KeepFresh(crate::paths::spawn_keep_fresh({
+        let files = vec![
+            paths.service_lock(&selected.name),
+            paths.status(&selected.name),
+        ];
+        move || files.clone()
+    }));
     process::prepare_supervisor()?;
     // foreground 状態を公開する前に登録し、その後の Ctrl+C を確実に受け取る。
     let signal = process::interrupt();
