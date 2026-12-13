@@ -98,20 +98,18 @@ pub fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
         let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file()
+            && metadata.permissions().mode() & 0o111 != 0
             && unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0
     }
     #[cfg(windows)]
     {
-        true
+        metadata.is_file()
     }
 }
